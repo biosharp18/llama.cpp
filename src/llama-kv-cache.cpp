@@ -555,7 +555,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
-        const auto sinfo_new = find_slot(ubatch, false);
+        const auto sinfo_new = find_slot_slidingwindow(ubatch, false);
         if (sinfo_new.empty()) {
             success = false;
             break;
@@ -675,7 +675,104 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
     return updated;
 }
+// Fixed find_slot_sliding_window function
+llama_kv_cache::slot_info llama_kv_cache::find_slot_slidingwindow(
+    const llama_ubatch & ubatch, bool cont) const {
+    
+    GGML_UNUSED(cont); // This fixes the unused parameter warning
+    
+    uint32_t n_tokens = ubatch.n_tokens;
+    uint32_t n_seqs = 1;
 
+    if (n_stream > 1) {
+        GGML_ASSERT(n_tokens % ubatch.n_seqs_unq == 0);
+        n_seqs = ubatch.n_seqs_unq;
+        n_tokens = n_tokens / n_seqs;
+    }
+
+    slot_info res = {
+        /*.s0   =*/ LLAMA_MAX_SEQ,
+        /*.s1   =*/ 0,
+        /*.strm =*/ { },
+        /*.idxs =*/ { },
+    };
+
+    res.resize(n_seqs);
+
+    const uint32_t WINDOW_SIZE = 1024;
+    
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        const auto seq_id = ubatch.seq_id_unq[s];
+        
+        res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
+        res.s1 = std::max<uint32_t>(res.s1, seq_to_stream[seq_id]);
+        res.strm[s] = seq_to_stream[seq_id];
+        res.idxs[s].reserve(n_tokens);
+
+        const auto & cells = v_cells[seq_to_stream[seq_id]];  // Note: const reference
+        
+        // Step 1: Count current tokens for this sequence
+        std::vector<std::pair<llama_pos, uint32_t>> seq_positions;
+        
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+                seq_positions.push_back({cells.pos_get(i), i});
+            }
+        }
+        
+        // Sort to find oldest tokens
+        std::sort(seq_positions.begin(), seq_positions.end());
+        
+        // Step 2: Identify slots to use (DON'T modify cells here!)
+        std::set<uint32_t> slots_to_use;
+        
+        // First, try to use empty slots
+        for (uint32_t i = 0; i < cells.size() && slots_to_use.size() < n_tokens; ++i) {
+            if (cells.is_empty(i)) {
+                slots_to_use.insert(i);
+            }
+        }
+        
+        // If we need more slots and would exceed window size, reuse oldest positions
+        uint32_t current_seq_tokens = seq_positions.size();
+        if (current_seq_tokens + n_tokens > WINDOW_SIZE) {
+            uint32_t tokens_to_reuse = std::min(
+                (uint32_t)(current_seq_tokens + n_tokens - WINDOW_SIZE),
+                (uint32_t)(n_tokens - slots_to_use.size())
+            );
+            
+            LLAMA_LOG_DEBUG("%s: Sliding window - will overwrite %d oldest tokens\n", 
+                __func__, tokens_to_reuse);
+            
+            // Mark oldest slots for reuse
+            for (uint32_t i = 0; i < tokens_to_reuse && i < seq_positions.size(); ++i) {
+                slots_to_use.insert(seq_positions[i].second);
+                if (slots_to_use.size() >= n_tokens) break;
+            }
+        }
+        
+        // If still not enough slots, just use any available
+        if (slots_to_use.size() < n_tokens) {
+            for (uint32_t i = 0; i < cells.size() && slots_to_use.size() < n_tokens; ++i) {
+                slots_to_use.insert(i);
+            }
+        }
+        
+        // Convert set to vector for result
+        for (uint32_t slot : slots_to_use) {
+            res.idxs[s].push_back(slot);
+            if (res.idxs[s].size() >= n_tokens) break;
+        }
+        
+        if (res.idxs[s].size() < n_tokens) {
+            LLAMA_LOG_ERROR("%s: Failed to find enough slots\n", __func__);
+            return { };
+        }
+    }
+
+    assert(res.s1 >= res.s0);
+    return res;
+}
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1728,7 +1825,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.seq_id[i]   = &dest_seq_id;
         }
 
-        const auto sinfo = find_slot(ubatch, true);
+        const auto sinfo = find_slot_slidingwindow(ubatch, true);
         if (sinfo.empty()) {
             LLAMA_LOG_ERROR("%s: failed to find available cells in kv cache\n", __func__);
             return false;
