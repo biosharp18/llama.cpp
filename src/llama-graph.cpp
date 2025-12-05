@@ -1599,6 +1599,16 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto * mctx_cur = inp->mctx;
 
+    //k_cur is our key tensor
+    LLAMA_LOG_DEBUG("hparams: n_embd_head_k=%d, n_head_kv=%d, n_tokens=%d\n", hparams.n_embd_head_k, hparams.n_head_kv(0), ubatch.n_tokens);
+    LLAMA_LOG_DEBUG("k_cur shape before reshape: [%lld, %lld, %lld, %lld]\n", k_cur->ne[0], k_cur->ne[1], k_cur->ne[2], k_cur->ne[3]);
+    ggml_tensor * k_mean_seq_first = ggml_reshape_4d(ctx0, k_cur, k_cur->ne[2], k_cur->ne[0], k_cur->ne[1], k_cur->ne[2]);
+    LLAMA_LOG_DEBUG("k_cur shape after reshape: [%lld, %lld, %lld, %lld]\n", k_mean_seq_first->ne[0], k_mean_seq_first->ne[1], k_mean_seq_first->ne[2], k_mean_seq_first->ne[3]);
+
+    
+    //ggml_tensor * k_mean = ggml_mean(ctx0, k_mean_seq_first); // mean over n_stream dimension
+    //LLAMA_LOG_DEBUG("tensor mean successful");
+    //ggml_tensor * k_dots = ggml_mul_mat(ctx0, k_cur, k_mean); //matmul of shape [head_dim, n_heads, n_tokens, batch] with [1, head_dim, n_tokens, batch]
     // store to KV cache
     {
         const auto & k_idxs = inp->get_k_idxs();
