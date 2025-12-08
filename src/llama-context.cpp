@@ -2376,7 +2376,7 @@ llama_context * llama_init_from_model(
         LLAMA_LOG_WARN("%s: model default pooling_type is [%d], but [%d] was specified\n", __func__,
                        model->hparams.pooling_type, params.pooling_type);
     }
-
+    params.n_ctx = 1024; // TEMPORARY HACK TO OVERRIDE CONTEXT SIZE CHECKS
     try {
         auto * ctx = new llama_context(*model, params);
         return ctx;

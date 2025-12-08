@@ -675,6 +675,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
     return updated;
 }
+// Fixed find_slot_sliding_window function
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
@@ -783,7 +784,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
-        if (head_cur > cells.get_used() + 2*n_tokens) {
+        if (head_cur > cells.get_used() + 2*n_tokens) { // If there are many unused cells before the current head, it resets to 0 to fill the cache from the beginning.
             head_cur = 0;
         }
 
@@ -842,7 +843,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 }
 
                 if (can_use) {
-                    res.idxs[s].push_back(idx);
+                    res.idxs[s].push_back(idx); //tell which idx to evict
                 } else {
                     if (cont) {
                         break;
@@ -874,10 +875,145 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
     return res;
 }
+llama_kv_cache::slot_info llama_kv_cache::evict_slots_slidingwindow(const llama_ubatch & ubatch, bool cont) {
+
+    if (debug > 0) {
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            const auto seq_id = ubatch.seq_id_unq[s];
+            const auto stream_id = seq_to_stream[seq_id];
+            auto & cells = v_cells[stream_id];
+            //auto & cells = v_cells[sinfo.strm[s]];
+            const uint32_t head_cur = v_heads[stream_id];
+
+            LLAMA_LOG_DEBUG("%s: stream[%d], n = %5d, used = %5d, head = %5d, size = %5d, n_swa = %5d\n",
+                    __func__, stream_id, cells.used_max_p1(), cells.get_used(), head_cur, get_size(), n_swa);
+
+            if ((debug == 2 && n_swa > 0) || debug > 2) {
+                std::string ss;
+                for (uint32_t i = 0; i < cells.size(); ++i) {
+                    if (cells.is_empty(i)) {
+                        ss += '.';
+                    } else {
+                        assert(cells.seq_count(i) >= 1);
+
+                        if (cells.seq_count(i) == 1) {
+                            ss += std::to_string(cells.seq_get(i));
+                        } else {
+                            ss += 'M';
+                        }
+                    }
+                    if (i%256 == 255) {
+                        ss += " *";
+                        ss += '\n';
+                    }
+                }
+                LLAMA_LOG_DEBUG("\n%s\n", ss.c_str());
+            }
+
+            if ((debug == 2 && n_swa > 0) || debug > 2) {
+                std::string ss;
+                for (uint32_t i = 0; i < cells.size(); ++i) {
+                    std::string cur;
+                    if (cells.is_empty(i)) {
+                        cur = '.';
+                    } else {
+                        cur = std::to_string(cells.pos_get(i));
+                    }
+                    const int n = cur.size();
+                    for (int j = 0; j < 5 - n; ++j) {
+                        cur += ' ';
+                    }
+                    ss += cur;
+                    if (i%256 == 255) {
+                        ss += " *";
+                    }
+                    if (i%64 == 63) {
+                        ss += '\n';
+                    }
+                }
+                LLAMA_LOG_DEBUG("\n%s\n", ss.c_str());
+            }
+
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (cells.seq_pos_min(s) < 0) {
+                    continue;
+                }
+
+                LLAMA_LOG_DEBUG("%s: stream[%d] min[%d] = %5d, max[%d] = %5d\n", __func__, stream_id, s, cells.seq_pos_min(s), s, cells.seq_pos_max(s));
+            }
+        }
+    }
+
+    uint32_t n_tokens = ubatch.n_tokens;
+    uint32_t n_seqs   = 1;
+
+    if (n_stream > 1) {
+        GGML_ASSERT(n_tokens % ubatch.n_seqs_unq == 0);
+
+        n_seqs   = ubatch.n_seqs_unq;
+        n_tokens = n_tokens / n_seqs;
+    }
+
+    slot_info res = {
+        /*.s0   =*/ LLAMA_MAX_SEQ,
+        /*.s1   =*/ 0,
+        /*.strm =*/ { },
+        /*.idxs =*/ { },
+    };
+
+    res.resize(n_seqs);
+
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        const auto seq_id = ubatch.seq_id_unq[s];
+
+        if (n_stream > 1) {
+            GGML_ASSERT(ubatch.n_seq_id[s*n_tokens]    == 1);
+            GGML_ASSERT(ubatch.seq_id  [s*n_tokens][0] == seq_id);
+        }
+
+        res.s0 = std::min<uint32_t>(res.s0, seq_to_stream[seq_id]);
+        res.s1 = std::max<uint32_t>(res.s1, seq_to_stream[seq_id]);
+
+        res.strm[s] = seq_to_stream[seq_id];
+        res.idxs[s].reserve(n_tokens);
+
+        auto & cells1 = v_cells[seq_to_stream[seq_id]];
+        if (cells1.is_full()){
+            //shift the existing cells. 
+            for (uint32_t i=0; i < cells1.size()-n_tokens; i++){ // shift cells
+                const auto idx = i;
+                cells1.rm(idx);
+                cells1.seq_add(idx, cells1.seq_get(idx + n_tokens));
+                cells1.pos_set(idx, cells1.pos_get(idx + n_tokens));
+                //shift the positions of existing cell
+            }
+            //now free up the last n_tokens cells and set them to be new tokens
+            for (uint32_t i= 0; i< n_tokens; i++){
+                const auto idx = cells1.size()-n_tokens + i;
+                cells1.rm(idx);
+                cells1.seq_add(idx, ubatch.seq_id[i][s]);
+                cells1.pos_set(idx, ubatch.pos[i]);
+                uint32_t evict_n = cells1.get_evict_n();
+                cells1.set_evict_n(evict_n + 1); //update the starting tokens that need to be evicted
+            }
+        } else{ // populate cells 
+            //write starting from the last position
+            uint32_t free_idx = cells1.used_max_p1();
+            for (uint32_t i= free_idx; i< std::min(n_tokens, cells1.size()); i++){
+                const auto idx = i;
+                cells1.rm(idx);
+                cells1.seq_add(idx, ubatch.seq_id[i-free_idx][s]);
+                cells1.pos_set(idx, ubatch.pos[i-free_idx]); 
+                //this is gonna break for vision models with 2d pos embeddings
+            }
+        }
+}
+}
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // keep track of the max sequence position that we would overwrite with this ubatch
     // for non-SWA cache, this would be always empty
+    //so read my get_slot_sliding window. This code is actually incorrect. Why? because lets assume tokens come in a stream. As soon as the kv cache is used up we want to "evict" the first tokens int he context. What does it mean to evict? Well it just means to set the K value to zero when trying to retrieve it from the cache, instead of actually storing a zero vector. 
     llama_seq_id seq_pos_max_rm[LLAMA_MAX_SEQ];
     for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
         seq_pos_max_rm[s] = -1;
@@ -1166,8 +1302,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const int64_t offs = sinfo.strm[s]*get_size();
-
-        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+        for (uint32_t i = 0; i < sinfo.size(); ++i) { //set the idxs
             data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
         }
     }
@@ -1235,7 +1370,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     const int64_t n_tps     = n_tokens/n_stream;
     const int64_t n_tps_pad = GGML_PAD(n_tps, GGML_KQ_MASK_PAD);
 
-    std::fill(data, data + ggml_nelements(dst), -INFINITY);
+    std::fill(data, data + ggml_nelements(dst), -INFINITY); //set everything to -inf first
 
     // Use only the previous KV cells of the correct sequence for each token of the ubatch.
     // It's assumed that if a token in the batch has multiple sequences, they are equivalent.
@@ -1987,9 +2122,10 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    //kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    //n_kv = kv->get_n_kv(sinfos[i_cur]);
+    kv->evict_slots_slidingwindow(ubatches[i_cur], true);
     n_kv = kv->get_n_kv(sinfos[i_cur]);
-
     return true;
 }
 

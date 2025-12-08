@@ -48,6 +48,15 @@ public:
         }
     }
 
+    bool is_full() const {
+        return used.size() == pos.size();
+    }
+    uint32_t get_evict_n() const {
+        return evict_pos;
+    }
+    void set_evict_n(uint32_t n) {
+        evict_pos = n;
+    }
     void reset_shift() {
         has_shift = false;
 
@@ -460,6 +469,7 @@ private:
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;
+    uint32_t evict_pos; // keeps track of starting tokens that should have 0 key and value
 
     std::vector<llama_pos> pos;
 
